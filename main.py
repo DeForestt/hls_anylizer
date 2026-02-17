@@ -23,7 +23,7 @@ import time
 import statistics
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urljoin
 
 import requests
@@ -34,6 +34,16 @@ class Segment:
     uri: str
     duration: float
     program_date_time: Optional[str] = None  # raw string if present
+
+
+@dataclass
+class Variant:
+    uri: str
+    bandwidth: Optional[int] = None
+    avg_bandwidth: Optional[int] = None
+    resolution: Optional[str] = None
+    frame_rate: Optional[float] = None
+    codecs: Optional[str] = None
 
 
 @dataclass
@@ -48,13 +58,30 @@ class PlaylistSnapshot:
     discontinuity_count: int
     is_endlist: bool
     segments: List[Segment]
+    variants: List[Variant]
 
 
 def _now() -> float:
     return time.time()
 
 
-def parse_m3u8(text: str, base_url: str) -> Tuple[Optional[int], Optional[int], Optional[int], int, bool, List[Segment]]:
+def _parse_attribute_list(value: str) -> Dict[str, str]:
+    attrs: Dict[str, str] = {}
+    for part in value.split(","):
+        if "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        key = key.strip().upper()
+        val = val.strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            val = val[1:-1]
+        attrs[key] = val
+    return attrs
+
+
+def parse_m3u8(
+    text: str, base_url: str
+) -> Tuple[Optional[int], Optional[int], Optional[int], int, bool, List[Segment], List[Variant]]:
     target_duration = None
     version = None
     media_sequence = None
@@ -62,8 +89,10 @@ def parse_m3u8(text: str, base_url: str) -> Tuple[Optional[int], Optional[int], 
     is_endlist = False
 
     segments: List[Segment] = []
+    variants: List[Variant] = []
     pending_duration: Optional[float] = None
     pending_pdt: Optional[str] = None
+    pending_stream_inf: Optional[Dict[str, str]] = None
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -114,11 +143,43 @@ def parse_m3u8(text: str, base_url: str) -> Tuple[Optional[int], Optional[int], 
                 pending_duration = None
             continue
 
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            pending_stream_inf = _parse_attribute_list(line.split(":", 1)[1])
+            continue
+
         if line.startswith("#"):
             # ignore other tags
             continue
 
         # URI line (segment or nested playlist)
+        if pending_stream_inf is not None:
+            abs_uri = urljoin(base_url, line)
+            attrs = pending_stream_inf
+            pending_stream_inf = None
+            try:
+                bandwidth = int(attrs.get("BANDWIDTH", "")) if "BANDWIDTH" in attrs else None
+            except ValueError:
+                bandwidth = None
+            try:
+                avg_bw = int(attrs.get("AVERAGE-BANDWIDTH", "")) if "AVERAGE-BANDWIDTH" in attrs else None
+            except ValueError:
+                avg_bw = None
+            try:
+                frame_rate = float(attrs.get("FRAME-RATE", "")) if "FRAME-RATE" in attrs else None
+            except ValueError:
+                frame_rate = None
+            variants.append(
+                Variant(
+                    uri=abs_uri,
+                    bandwidth=bandwidth,
+                    avg_bandwidth=avg_bw,
+                    resolution=attrs.get("RESOLUTION"),
+                    frame_rate=frame_rate,
+                    codecs=attrs.get("CODECS"),
+                )
+            )
+            continue
+
         if pending_duration is not None:
             abs_uri = urljoin(base_url, line)
             segments.append(Segment(uri=abs_uri, duration=pending_duration, program_date_time=pending_pdt))
@@ -128,7 +189,77 @@ def parse_m3u8(text: str, base_url: str) -> Tuple[Optional[int], Optional[int], 
             # Could be nested playlist; ignore for now.
             pass
 
-    return target_duration, version, media_sequence, discontinuity_count, is_endlist, segments
+    return target_duration, version, media_sequence, discontinuity_count, is_endlist, segments, variants
+
+
+def describe_variant(variant: Variant, include_uri: bool = False) -> str:
+    parts = []
+    if variant.bandwidth:
+        parts.append(f"{variant.bandwidth / 1000:.0f}kbps")
+    elif variant.avg_bandwidth:
+        parts.append(f"{variant.avg_bandwidth / 1000:.0f}kbps avg")
+    if variant.resolution:
+        parts.append(variant.resolution)
+    if variant.frame_rate:
+        parts.append(f"{variant.frame_rate:.1f}fps")
+    if variant.codecs:
+        parts.append(variant.codecs)
+    if include_uri or not parts:
+        parts.append(variant.uri)
+    return " ".join(parts)
+
+
+def select_variant(variants: List[Variant], selector: Optional[str]) -> Optional[Variant]:
+    if not variants:
+        return None
+    if selector:
+        query = selector.strip()
+        if query.startswith("#"):
+            query_idx = query[1:].strip()
+            if not query_idx:
+                return None
+            try:
+                idx = int(query_idx)
+            except ValueError:
+                return None
+            if 0 <= idx < len(variants):
+                return variants[idx]
+            return None
+
+        lowered = query.lower()
+        matched: List[Variant] = []
+        for var in variants:
+            hay_parts = []
+            if var.bandwidth is not None:
+                hay_parts.append(str(var.bandwidth))
+            if var.avg_bandwidth is not None:
+                hay_parts.append(str(var.avg_bandwidth))
+            if var.resolution:
+                hay_parts.append(var.resolution)
+            if var.codecs:
+                hay_parts.append(var.codecs)
+            if var.frame_rate is not None:
+                hay_parts.append(f"{var.frame_rate:.1f}")
+            tail = var.uri.rsplit("/", 1)[-1]
+            hay_parts.append(tail)
+            haystack = " ".join(hay_parts).lower()
+            if lowered in haystack:
+                matched.append(var)
+        if matched:
+            variants = matched
+        else:
+            if query.isdigit():
+                idx = int(query)
+                if 0 <= idx < len(variants):
+                    return variants[idx]
+            return None
+
+    def _variant_score(var: Variant) -> Tuple[int, int]:
+        primary = var.bandwidth or var.avg_bandwidth or 0
+        secondary = var.avg_bandwidth or 0
+        return primary, secondary
+
+    return max(variants, key=_variant_score)
 
 
 SEGMENT_SNIFF_BYTES = 188 * 6
@@ -237,7 +368,7 @@ def fetch_playlist(session: requests.Session, url: str, timeout: float) -> Playl
         r = session.get(url, timeout=timeout, headers={"Cache-Control": "no-cache"})
         fetch_ms = (_now() - t0) * 1000.0
         base_url = r.url  # final URL after redirects
-        td, ver, seq, disc, endlist, segs = parse_m3u8(r.text, base_url)
+        td, ver, seq, disc, endlist, segs, variants = parse_m3u8(r.text, base_url)
         return PlaylistSnapshot(
             fetched_at=_now(),
             http_status=r.status_code,
@@ -249,6 +380,7 @@ def fetch_playlist(session: requests.Session, url: str, timeout: float) -> Playl
             discontinuity_count=disc,
             is_endlist=endlist,
             segments=segs,
+            variants=variants,
         )
     except requests.RequestException as e:
         fetch_ms = (_now() - t0) * 1000.0
@@ -263,6 +395,7 @@ def fetch_playlist(session: requests.Session, url: str, timeout: float) -> Playl
             discontinuity_count=0,
             is_endlist=False,
             segments=[],
+            variants=[],
         )
 
 
@@ -300,11 +433,20 @@ def main() -> int:
         action="store_true",
         help="download newest segments and try to catch obvious corruption (extra network)",
     )
+    ap.add_argument(
+        "--variant",
+        help=(
+            "when playlist is a master manifest, pick a variant using a resolution/bitrate substring "
+            "or #index (default highest bandwidth)"
+        ),
+    )
     args = ap.parse_args()
 
     session = requests.Session()
     session.headers.update({"User-Agent": args.user_agent})
 
+    playlist_url = args.playlist_url
+    active_variant: Optional[Variant] = None
     last_seq: Optional[int] = None
     last_advance_at: Optional[float] = None
     manifest_fail_streak = 0
@@ -319,7 +461,27 @@ def main() -> int:
 
     try:
         while True:
-            snap = fetch_playlist(session, args.playlist_url, args.timeout)
+            snap = fetch_playlist(session, playlist_url, args.timeout)
+
+            if snap.variants:
+                ts_master = time.strftime("%H:%M:%S", time.localtime(snap.fetched_at))
+                print(f"[{ts_master}] Detected master playlist with {len(snap.variants)} variants")
+                for idx, var in enumerate(snap.variants):
+                    print(f"       [{idx}] {describe_variant(var, include_uri=True)}")
+
+                chosen = select_variant(snap.variants, args.variant)
+                if chosen is None:
+                    print(
+                        "       ERROR: --variant selector did not match any variants. "
+                        "Specify an index or substring unique to the rendition you want."
+                    )
+                    return 2
+
+                active_variant = chosen
+                playlist_url = chosen.uri
+                print(f"       -> Monitoring variant {describe_variant(chosen)}\n")
+                # Immediately loop again to fetch the media playlist for the chosen variant.
+                continue
 
             if snap.http_status != 200 or not snap.segments:
                 manifest_fail_streak += 1
@@ -429,11 +591,13 @@ def main() -> int:
             td = snap.target_duration
             seq = snap.media_sequence
 
+            variant_note = f" variant={describe_variant(active_variant)}" if active_variant else ""
+
             print(
                 f"[{ts}] manifest={status} fetch={snap.fetch_ms:.0f}ms "
                 f"len={snap.text_len}B td={td} ver={snap.version} seq={seq} "
                 f"segs={seg_count} win={format_seconds(window_sec)} disc={snap.discontinuity_count} "
-                f"{'ENDLIST' if snap.is_endlist else 'LIVE'}"
+                f"{'ENDLIST' if snap.is_endlist else 'LIVE'}{variant_note}"
             )
 
             if dur_avg is not None:
